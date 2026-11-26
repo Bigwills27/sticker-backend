@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { AppError, classifyUrl, identifiers } from './media.js';
 
 const blocked=()=>new AppError('DISCOVERY_BLOCKED','TikTok did not return readable comment data. Try again later; no example or unrelated sticker has been substituted.',502);
-const request=(url)=>fetch(url,{redirect:'manual',signal:AbortSignal.timeout(15000)});
+const request=(url,signal)=>fetch(url,{redirect:'manual',signal});
 
-export async function resolveTikTokUrl(input,{request:send=request}={}){
+export async function resolveTikTokUrl(input,{request:send=request,signal=AbortSignal.timeout(5000)}={}){
  let current=input,commentId=null;
  for(let hop=0;hop<8;hop++){
   if(classifyUrl(current)!=='comment')throw new AppError('INVALID_URL','Paste a TikTok comment or video link.');
@@ -12,7 +12,7 @@ export async function resolveTikTokUrl(input,{request:send=request}={}){
   if(commentId&&ids.commentId&&commentId!==ids.commentId)throw new AppError('INVALID_COMMENT_ID','TikTok redirected to a different comment. Copy the comment link again.');
   commentId=commentId||ids.commentId;
   if(ids.videoId)return {...ids,commentId,resolvedUrl:current};
-  const response=await send(current);
+  const response=await send(current,signal);
   const location=response.headers.get('location');
   await response.body?.cancel();
   if(!location||response.status<300||response.status>=400)throw new AppError('VIDEO_NOT_IDENTIFIED','This link did not resolve to a TikTok video. Copy its share link again.');
@@ -73,25 +73,38 @@ async function readTikTokPage({videoId,parentCommentId,commentId,cursor,signal})
  // Current mobile response includes original media for newer type-17 stickers.
  // Without the version/platform fields TikTok returns only a "[Sticker]" marker.
  url.search=new URLSearchParams({aid:'1233',version_code:'420000',version_name:'42.0.0',device_platform:'android',[parentCommentId?'item_id':'aweme_id']:videoId,count:'50',cursor:String(cursor),...(parentCommentId?{comment_id:parentCommentId}:commentId&&cursor===0?{insert_ids:commentId}:{})}).toString();
- const response=await fetch(url,{redirect:'error',headers:{'Accept':'application/json','Accept-Language':'en-US,en;q=0.9','User-Agent':'Mozilla/5.0 (Linux; Android 13; Pixel 7)','Referer':'https://www.tiktok.com/'},signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
+ const response=await fetch(url,{redirect:'error',headers:{'Accept':'application/json','Accept-Language':'en-US,en;q=0.9','User-Agent':'Mozilla/5.0 (Linux; Android 13; Pixel 7)','Referer':'https://www.tiktok.com/'},signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])});
  if(!response.ok)throw blocked();
- const text=await response.text();
- if(text.length>12*1024*1024)throw blocked();
- try{return JSON.parse(text)}catch{throw blocked()}
+ const maxBytes=12*1024*1024,chunks=[];
+ let size=0;
+ for await(const chunk of response.body){
+  size+=chunk.byteLength;
+  if(size>maxBytes)throw blocked();
+  chunks.push(chunk);
+ }
+ try{return JSON.parse(Buffer.concat(chunks,size).toString('utf8'));}catch{throw blocked();}
+
 }
 
-export async function scanComments(target,{readPage=readTikTokPage,maxPages=200,signal=AbortSignal.timeout(Number(process.env.DISCOVERY_TIMEOUT_MS||150000))}={}){
+function scanDeadline(target){
+ const max=target.commentId?12000:25000;
+ const configured=Number(process.env.DISCOVERY_TIMEOUT_MS);
+ return AbortSignal.timeout(Number.isSafeInteger(configured)&&configured>0?Math.min(configured,max):max);
+}
+
+export async function scanComments(target,{readPage=readTikTokPage,maxPages=200,signal=scanDeadline(target)}={}){
  const {videoId,commentId}=target;
  const comments=new Map(),candidates=new Map(),replyQueue=[],queuedReplies=new Set(),replyTotals=new Map();
  let requests=0,total=null,stopReason=null,topExhausted=false,matchedComment=null,repliesExhausted=true;
+ const matchController=new AbortController(),pageSignal=AbortSignal.any([signal,matchController.signal]);
  const remember=(comment,parentCommentId=null)=>{
   if(String(comment.aweme_id)!==videoId||typeof comment.cid!=='string')return;
   if(parentCommentId)comment={...comment,reply_id:parentCommentId};
-  if(!comments.has(comment.cid))comments.set(comment.cid,comment);
+  if(!comments.has(comment.cid))comments.set(comment.cid,comment.reply_id&&comment.reply_id!=='0'?comment.reply_id:null);
   for(const row of extractCommentMedia(comment,videoId)){
    if(!candidates.get(row.id)?.available||row.available)candidates.set(row.id,row);
   }
-  if(comment.cid===commentId)matchedComment=comment;
+  if(comment.cid===commentId){matchedComment=comment;matchController.abort();}
   if(Number(comment.reply_comment_total)>0&&!queuedReplies.has(comment.cid)){
    queuedReplies.add(comment.cid);replyQueue.push(comment.cid);
   }
@@ -101,18 +114,21 @@ export async function scanComments(target,{readPage=readTikTokPage,maxPages=200,
  async function paginate(parentCommentId=null){
   let cursor=0;const cursors=new Set();
   while(true){
+   if(matchedComment)return false;
    if(requests>=maxPages||signal.aborted){stopReason=signal.aborted?'timeout':'scan_limit';return false;}
    cursors.add(String(cursor));requests++;
    let data;
    try{
-    data=await readPage({videoId,parentCommentId,commentId,cursor,signal});
+    data=await readPage({videoId,parentCommentId,commentId,cursor,signal:pageSignal});
     if(data?.status_code!==0||!Array.isArray(data.comments)||![0,1,false,true].includes(data.has_more))throw blocked();
    }catch{
-    if(!comments.size&&requests===1)throw blocked();
+    if(matchedComment)return false;
+    if(!parentCommentId&&!comments.size&&requests===1)throw blocked();
     stopReason=signal.aborted?'timeout':'source_unavailable';return false;
    }
    if(!parentCommentId&&Number.isFinite(data.total))total=data.total;
    if(parentCommentId&&Number.isFinite(data.total))replyTotals.set(parentCommentId,Math.max(replyTotals.get(parentCommentId)||0,data.total));
+   if(matchedComment)return false;
    for(const comment of data.comments)remember(comment,parentCommentId);
    if(commentId&&matchedComment)return false;
    if(!data.has_more)return true;
@@ -123,18 +139,29 @@ export async function scanComments(target,{readPage=readTikTokPage,maxPages=200,
  }
  topExhausted=await paginate();
  if(!matchedComment){
-  for(let i=0;i<replyQueue.length;i++){
-   if(signal.aborted||requests>=maxPages||['timeout','scan_limit'].includes(stopReason))break;
-   if(!await paginate(replyQueue[i]))repliesExhausted=false;
-   if(matchedComment)break;
+  let nextReply=0;
+  async function scanReplies(){
+   while(nextReply<replyQueue.length&&!matchedComment&&!signal.aborted&&requests<maxPages){
+    if(!await paginate(replyQueue[nextReply++]))repliesExhausted=false;
+   }
+  }
+  await Promise.all(Array.from({length:Math.min(3,replyQueue.length)},scanReplies));
+  if(!matchedComment&&nextReply<replyQueue.length){
+   repliesExhausted=false;stopReason=signal.aborted?'timeout':'scan_limit';
   }
  }
- const topLevelCount=[...comments.values()].filter(c=>!c.reply_id||c.reply_id==='0').length;
- const replyCounts=new Map();for(const comment of comments.values()){if(comment.reply_id&&comment.reply_id!=='0')replyCounts.set(comment.reply_id,(replyCounts.get(comment.reply_id)||0)+1);}
+ let topLevelCount=0;
+ const replyCounts=new Map();
+ for(const parentId of comments.values()){
+  if(parentId)replyCounts.set(parentId,(replyCounts.get(parentId)||0)+1);
+  else topLevelCount++;
+ }
  const repliesMissing=[...replyTotals].some(([id,count])=>(replyCounts.get(id)||0)<count);
  const commentsMissing=total!==null&&topLevelCount<total;
  const coverage={scannedComments:comments.size,reportedComments:total,complete:topExhausted&&repliesExhausted&&!stopReason&&!commentsMissing&&!repliesMissing,stopReason:stopReason||(topExhausted&&(commentsMissing||repliesMissing)?'comments_not_exposed':null),requests};
- const selected=[...candidates.values()].filter(row=>!commentId||row.commentId===commentId);
+ const replyOrder=new Map(replyQueue.map((id,index)=>[id,index]));
+ const selected=[...candidates.values()].filter(row=>!commentId||row.commentId===commentId)
+  .sort((a,b)=>(replyOrder.get(a.parentCommentId)??-1)-(replyOrder.get(b.parentCommentId)??-1));
  const counts={sticker:selected.filter(r=>r.type==='sticker').length,photo:selected.filter(r=>r.type==='photo').length,unavailable:selected.filter(r=>!r.available).length};
  const matchStatus=!commentId?null:!matchedComment?'not_retrieved':!selected.length?'no_media':selected.some(r=>r.available)?'matched':'media_unavailable';
  if(matchStatus==='media_unavailable')logMissingMedia(matchedComment,{videoId,commentId});

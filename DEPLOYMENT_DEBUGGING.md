@@ -90,3 +90,9 @@ If Shell is unavailable, use the Environment/Logs method above. Do not share
 The successful direct-CDN probe is a temporary workaround: a current media URL
 found locally can be pasted into the existing application. Signed CDN URLs
 expire, and this route does not claim exact-comment provenance.
+
+## Warm extraction timing
+
+Set `STICKER_TIMINGS=1` in Render and inspect the `[sticker-job]` entries from fresh comment and video links. The entries include queue, discovery, download, conversion, total time and TikTok page count where applicable. They omit submitted URLs and recipient data.
+
+Exact-comment and direct-file requests have two concurrent slots. Whole-video scans and ZIP downloads each have a separate slot. Matching requests share the same job for up to two minutes after completion. The default discovery budget is 12 seconds for an exact comment and 25 seconds for a whole video, after short-link resolution. Timed-out video scans show the results found so far and flag incomplete coverage. Use short links, direct comment URLs and busy videos when measuring warm performance because they exercise different upstream paths.

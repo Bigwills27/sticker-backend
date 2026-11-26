@@ -34,14 +34,14 @@ export async function downloadMedia(url,{signal}={}){
  if(signal?.aborted)throw aborted();
  return new Promise((resolve,reject)=>{
   const max=20*1024*1024;let chunks=[],size=0,done=false,timer;
-  const child=spawn('curl',['--fail','--silent','--show-error','--proto','=https','--connect-timeout','10','--max-time','45','--max-filesize',String(max),url]);
+  const child=spawn('curl',['--fail','--silent','--show-error','--proto','=https','--connect-timeout','5','--max-time','12','--max-filesize',String(max),url]);
   const cleanup=()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort)};
   const fail=e=>{if(done)return;done=true;cleanup();child.kill();reject(e)};
   const abort=()=>fail(aborted());signal?.addEventListener('abort',abort,{once:true});
-  timer=setTimeout(()=>fail(new AppError('DOWNLOAD_TIMEOUT','The download took too long. Try again.')),50000);
+  timer=setTimeout(()=>fail(new AppError('DOWNLOAD_TIMEOUT','The download took too long. Try again.')),13000);
   child.stdout.on('data',c=>{if(done)return;size+=c.length;if(size>max)fail(new AppError('MEDIA_TOO_LARGE','The source exceeds the 20 MB limit.'));else chunks.push(c)});
   child.stderr.resume();child.on('error',()=>fail(new AppError('DOWNLOAD_UNAVAILABLE','Install curl to download source stickers.')));
-  child.on('close',code=>{cleanup();if(done)return;done=true;if(code!==0)return reject(new AppError('DOWNLOAD_FAILED','The media could not be downloaded. Its link may have expired.'));resolve(Buffer.concat(chunks));});
+  child.on('close',code=>{cleanup();if(done)return;done=true;if(code===28)return reject(new AppError('DOWNLOAD_TIMEOUT','The download took too long. Try again.'));if(code!==0)return reject(new AppError('DOWNLOAD_FAILED','The media could not be downloaded. Its link may have expired.'));resolve(Buffer.concat(chunks));});
  });
 }
 export async function inspect(buffer){
@@ -59,7 +59,7 @@ export async function convertMedia(buffer){
  if(original.animated&&(original.durationMs>10000||original.frameDurationsMs.length!==original.frames||original.frameDurationsMs.some(d=>d<8)))throw new AppError('UNSUPPORTED_TIMING','Animations must be 10 seconds or shorter, with frames of at least 8 ms.');
  const limit=(original.animated?500:100)*1024;
  for(const quality of [85,65,45,25]){
-  const bytes=await sharp(buffer,{animated:true,limitInputPixels:80000000}).rotate().resize({width:512,height:512,fit:'contain',background:{r:0,g:0,b:0,alpha:0}}).webp({quality,effort:4,loop:original.loop,...(original.animated?{delay:original.frameDurationsMs}:{}),minSize:false}).toBuffer();
+  const bytes=await sharp(buffer,{animated:true,limitInputPixels:80000000}).rotate().resize({width:512,height:512,fit:'contain',background:{r:0,g:0,b:0,alpha:0}}).webp({quality,effort:original.animated?2:4,loop:original.loop,...(original.animated?{delay:original.frameDurationsMs}:{}),minSize:false}).toBuffer();
   const output=await inspect(bytes);
   const checks={webp:output.format==='webp',dimensions:output.width===512&&output.height===512,size:bytes.length<=limit,animationPreserved:output.animated===original.animated,timingPreserved:JSON.stringify(output.frameDurationsMs)===JSON.stringify(original.frameDurationsMs),loopPreserved:!original.animated||output.loop===original.loop,alphaPreserved:!original.hasAlpha||output.hasAlpha};
   if(Object.values(checks).every(Boolean))return {bytes,metadata:{original,output,checks,quality,validated:true,deviceImportTested:false}};
