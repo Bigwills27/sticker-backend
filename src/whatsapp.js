@@ -94,9 +94,8 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
     if (leaseLost) ctx.ownsLease = false;
     let stopped = false;
     try {await stop(ctx);stopped = true;} catch {log('cleanup_failed','CLEANUP_FAILED');}
-    // A paired account survives network timeouts. Retry with its saved credentials;
-    // storage/ownership failures and expired unpaired QR codes require admin recovery.
-    if (stopped && !leaseLost && ctx.auth?.state.creds.registered && ['CONNECTION_TIMEOUT','CONNECTION_FAILED','PAIRING_TIMEOUT'].includes(code) && !active) retry(ctx.options,ctx.revision,null);
+    // Retry transport and database connection failures with the saved session.
+    if (stopped && !active && (ctx.auth?.state.creds.registered || ctx.options.savedOnly) && ['CONNECTION_TIMEOUT','CONNECTION_FAILED','PAIRING_TIMEOUT','DATABASE_UNAVAILABLE','LEASE_RENEWAL_TIMEOUT'].includes(code)) retry({...ctx.options,savedOnly:true},ctx.revision,null);
     void event('connection_failed',message);
   }
   function arm(ctx,milliseconds,code,message) {
@@ -110,10 +109,10 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
   function retry(options,token,code) {
     if (token !== revision || closed) return;
     attempts++;
-    if (attempts > 6) {
-      transition({status:'error',errorCode:code===440?'SESSION_REPLACED':'RECONNECT_LIMIT',error:'WhatsApp could not reconnect after several attempts. Reset the session to get a new QR code.',...noProgress(),...noPairing()});return;
+    if (attempts > 6 && (code === 440 || !options.savedOnly && !view.savedSession)) {
+      transition({status:'error',errorCode:code===440?'SESSION_REPLACED':'RECONNECT_LIMIT',error:'WhatsApp could not reconnect after several attempts. Use Reconnect WhatsApp to try again.',...noProgress(),...noPairing()});return;
     }
-    const delay = code === 515 ? 500 : Math.min(30_000,1000*2**(attempts-1));
+    const delay = code === 515 ? 500 : Math.min(30_000,1000*2**Math.min(attempts-1,5));
     transition({status:code===440?'busy':'reconnecting',phase:'retry_wait',retryAttempt:attempts,nextRetryAt:new Date(Date.now()+delay).toISOString(),operationDeadlineAt:null,operationStartedAt:null,...noPairing()});
     retryTimer = setTimeout(() => {void serial(async () => {if (token === revision && !closed) await begin(options);});},delay);retryTimer.unref?.();
   }
@@ -142,6 +141,10 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
   }
   async function connection(ctx,update,options) {
     if (!current(ctx)) return;
+    if (update.qr && options.savedOnly) {
+      await fail(ctx,'SESSION_INVALID','WhatsApp requested a new link. Use Reset session to get a new QR.');
+      return;
+    }
     if (update.qr && options.method === 'code' && !ctx.auth.state.creds.registered && !ctx.requestedCode) {
       ctx.requestedCode = true;
       transition({phase:'requesting_code'});
@@ -174,15 +177,15 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
       const code = Number.isInteger(Number(raw)) ? Number(raw) : null;
       transition({lastDisconnectCode:code,...noPairing()});log('socket_closed',code ? `WHATSAPP_${code}` : 'CONNECTION_CLOSED');
       if ([401,500,440,411].includes(code)) {
-        transition({status:'disconnecting',phase:'clearing_session',operationStartedAt:new Date().toISOString(),operationDeadlineAt:new Date(Date.now()+limits.cleanup).toISOString()});
+        transition({status:'disconnecting',phase:[401,411].includes(code)?'clearing_session':'disconnecting',operationStartedAt:new Date().toISOString(),operationDeadlineAt:new Date(Date.now()+limits.cleanup).toISOString()});
         let cleared = false, cleanupFailed = false;
         try {
           try {await stop(ctx,{preserveLease:true});}
-          finally {if (code !== 440 && ctx.ownsLease && await bounded(store.renewLease(ctx.owner))) {await bounded(store.clearAuth(ctx.owner));cleared = true;}}
+          finally {if ([401,411].includes(code) && ctx.ownsLease && await bounded(store.renewLease(ctx.owner))) {await bounded(store.clearAuth(ctx.owner));cleared = true;}}
         } catch {cleanupFailed = !cleared;log('cleanup_failed','SESSION_CLEANUP_FAILED');
         } finally {
           try {await release(ctx);} catch {cleanupFailed = true;log('cleanup_failed','LEASE_RELEASE_FAILED');}
-          if (ctx.revision === revision && !active) transition({status:cleanupFailed?'error':'disconnected',phoneNumber:null,name:null,savedSession:!cleared,errorCode:cleanupFailed?'SESSION_CLEANUP_FAILED':code===440?'SESSION_REPLACED':'SESSION_INVALID',error:cleanupFailed?'The old session could not be cleared. Reset it when the database connection is available.':code===440?'This session is connected elsewhere. Stop the other backend, then reconnect.':'WhatsApp rejected the saved session. Connect again or reset it to get a new QR.',...noPairing(),...noProgress()});
+          if (ctx.revision === revision && !active) transition({status:cleanupFailed?'error':'disconnected',phoneNumber:null,name:null,savedSession:!cleared,errorCode:cleanupFailed?'SESSION_CLEANUP_FAILED':code===440?'SESSION_REPLACED':'SESSION_INVALID',error:cleanupFailed?'The old session could not be cleared. Reset it when the database connection is available.':code===440?'This session is connected elsewhere. Stop the other backend, then reconnect.':'WhatsApp rejected the saved session. Try reconnecting or use Reset session to link again.',...noPairing(),...noProgress()});
         }
         void event('disconnected','WhatsApp requires a new connection');return;
       }
@@ -220,6 +223,11 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
       try {ctx.auth = await bounded((authFactory ?? authState)(ctx.owner));}
       catch {await fail(ctx,'AUTH_STORAGE_FAILED','The saved WhatsApp session could not be read or updated. Reset the session to pair again.');return;}
       if (!current(ctx)) {await stop(ctx);return;}
+      if(options.savedOnly&&!ctx.auth.state.creds.registered){
+        await stop(ctx);
+        if(ctx.revision===revision&&!active)transition({status:'disconnected',savedSession:false,phoneNumber:null,name:null,...noProgress(),...noPairing()});
+        return;
+      }
       transition({phase:'opening_connection',savedSession:!!ctx.auth.state.creds.registered});
       // Use Baileys' supported default browser identity rather than a fabricated OS/version.
       const persistentKeys={
@@ -263,7 +271,7 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
   }
   return {
     status:() => ({...view}),
-    async startSaved() {return serial(async () => {try {if (await bounded(store.hasAuth())) await begin();} catch {transition({status:'error',errorCode:'DATABASE_UNAVAILABLE',error:'The saved session could not be loaded. Check the database, then retry or reset.',...noProgress()});}});},
+    async startSaved() {return serial(async () => {try {if (await bounded(store.hasAuth())) await begin({method:'qr',savedOnly:true});} catch {retry({method:'qr',savedOnly:true},revision,null);}});},
     async connect({method='qr',phoneNumber}={}) {
       if (!['qr','code'].includes(method)) throw new AppError('INVALID_PAIRING','Choose QR or phone pairing.');
       const normalized = String(phoneNumber ?? '').replace(/[\s+()-]/g,'');
@@ -276,6 +284,12 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
         await begin({method,phoneNumber:normalized});return {...view};
       });
     },
+    async reconnect() {return serial(async () => {
+      if (!view.savedSession && !await bounded(store.hasAuth())) throw new AppError('NO_SAVED_SESSION','Connect WhatsApp to link an account first.',409);
+      cancelRetries();attempts=0;
+      if(active){try{await stop(active);}catch{log('cleanup_failed','CLEANUP_FAILED');}}
+      await begin({method:'qr',savedOnly:true});return {...view};
+    });},
     async reset() {return serial(async () => {
       cancelRetries();attempts = 0;
       transition({status:'resetting',phase:'clearing_session',error:null,errorCode:null,lastDisconnectCode:null,...noPairing(),operationStartedAt:new Date().toISOString(),operationDeadlineAt:new Date(Date.now()+30_000).toISOString(),nextRetryAt:null});
@@ -346,16 +360,19 @@ export function createWhatsAppRuntime({store, authFactory, authState, socketFact
       if(!await bounded(store.renewLease(ctx.owner))){await fail(ctx,'SESSION_OWNERSHIP_LOST','WhatsApp connection was lost.',{leaseLost:true});throw new AppError('WHATSAPP_OFFLINE','WhatsApp delivery is reconnecting.',503);}
       if(!current(ctx))throw new AppError('WHATSAPP_OFFLINE','WhatsApp delivery is reconnecting.',503);
       confirmLease(ctx,leaseStarted);
+      let matches;
+      try{matches=await bounded(ctx.socket.onWhatsApp(phoneNumber.slice(1)));}
+      catch{if(current(ctx))throw new AppError('LOOKUP_UNAVAILABLE','WhatsApp could not verify this number right now. Please try again shortly.',503);}
+      if(!current(ctx))throw new AppError('WHATSAPP_OFFLINE','WhatsApp delivery is reconnecting.',503);
+      if(view.storageWarning)throw new AppError('DATABASE_RETRYING','Session storage is reconnecting. Please try again shortly.',503);
+      if(!Array.isArray(matches))throw new AppError('LOOKUP_UNAVAILABLE','WhatsApp could not verify this number right now. Please try again shortly.',503);
+      const registered=matches.find(match=>match.exists===true);
+      if(!registered)throw new AppError('NOT_ON_WHATSAPP','This number is not registered on WhatsApp. Check the number and country.',422);
+      const target=typeof registered.jid==='string'?jidNormalizedUser(registered.jid):'';
+      if(!/^\d{7,20}@(s\.whatsapp\.net|lid)$/.test(target))throw new AppError('LOOKUP_UNAVAILABLE','WhatsApp could not verify this number right now. Please try again shortly.',503);
       const request=await bounded(store.claimRequest(tokenHash,recipientHash(jidNormalizedUser(jid))));
       if(!request)throw new AppError('RECIPIENT_LIMIT','This number has reached its sticker limit. Please try again later.',429);
       try{
-        const matches=await bounded(ctx.socket.onWhatsApp(phoneNumber.slice(1)));
-        if(!Array.isArray(matches))throw new AppError('LOOKUP_UNAVAILABLE','WhatsApp could not verify this number right now. Please try again shortly.',503);
-        const registered=matches.find(match=>match.exists===true);
-        if(!registered)throw new AppError('NOT_ON_WHATSAPP','This number is not registered on WhatsApp. Check the number and country.',422);
-        const target=typeof registered.jid==='string'?jidNormalizedUser(registered.jid):'';
-        if(!/^\d{7,20}@(s\.whatsapp\.net|lid)$/.test(target))throw new AppError('LOOKUP_UNAVAILABLE','WhatsApp could not verify this number right now. Please try again shortly.',503);
-        if(!current(ctx))throw new AppError('WHATSAPP_OFFLINE','WhatsApp delivery is reconnecting.',503);
         const sent=await sendSticker(ctx,target,request.sticker);
         await bounded(store.finishRequest(request.id,'delivered',sent?.key?.id));
         void event('delivered','Sticker sent to a requested WhatsApp number');

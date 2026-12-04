@@ -6,7 +6,7 @@ import {normalizePhoneNumber} from './phone.js';
 export function createWhatsAppApi({store,auth,runtime,origins,batches}){
  return async function handle(req,res,pathname,{json,body,readStickerJob,readBatchCandidates}){
   if(pathname==='/api/whatsapp/status'&&req.method==='GET'){
-   const connection=runtime.status();json(res,200,{available:connection.status==='connected'&&!connection.storageWarning});return true;
+   const connection=runtime.status();json(res,200,{available:connection.status==='connected'&&!connection.storageWarning,...(batches?{canQueue:true}:{})});return true;
   }
   if(pathname==='/api/whatsapp/batches'&&req.method==='POST'){
    if(!origins.has(req.headers.origin))throw new AppError('ORIGIN_DENIED','Use the Sticker Studio app to send stickers.',403);
@@ -28,6 +28,7 @@ export function createWhatsAppApi({store,auth,runtime,origins,batches}){
    if(!origins.has(req.headers.origin))throw new AppError('ORIGIN_DENIED','Use the Sticker Studio app to send a sticker.',403);
    if(!await store.checkLimit(`whatsapp-check:${digest(clientAddress(req))}`,60,60))throw new AppError('SEND_LIMIT','Too many requests. Please try again shortly.',429);
    const input=await body(req);
+   if(batches){json(res,202,await batches.createSingle(input,clientAddress(req),readStickerJob));return true;}
    if(!/^[a-f0-9]{32}$/.test(input?.jobId||'')||!/^[a-f0-9]{32}$/.test(input?.requestId||''))throw new AppError('INVALID_JOB','Open a converted sticker to send it to WhatsApp.');
    const phone=normalizePhoneNumber(input.phoneNumber,input.country??'NG');
    const tokenHash=digest(`direct:${input.requestId}:${input.jobId}:${phone.number}`),recipientHash=store.hashRecipient(phone.number.slice(1)+'@s.whatsapp.net');
@@ -81,6 +82,9 @@ export function createWhatsAppApi({store,auth,runtime,origins,batches}){
     if(!['qr','code'].includes(method))throw new AppError('INVALID_PAIRING','Choose QR code or phone number pairing.');
     if(method==='code'&&(typeof input.phoneNumber!=='string'||!/^\d{7,15}$/.test(input.phoneNumber)))throw new AppError('INVALID_PHONE','Enter your phone number with its country code, using digits only.');
     json(res,200,{whatsapp:await runtime.connect({method,phoneNumber:input.phoneNumber})});return true;
+   }
+   if(pathname==='/api/admin/whatsapp/reconnect'){
+    await body(req);json(res,200,{whatsapp:await runtime.reconnect()});return true;
    }
    if(pathname==='/api/admin/whatsapp/disconnect'){
     await runtime.disconnect();json(res,200,{whatsapp:runtime.status()});return true;

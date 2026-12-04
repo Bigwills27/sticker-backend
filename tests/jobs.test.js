@@ -69,3 +69,30 @@ test('HTTP: conversion limits preserve the matched original for download',async(
   assert.equal(job.result.conversionUnavailable.code,'UNSUPPORTED_TIMING');assert.deepEqual(Buffer.from(await(await fetch(base+job.result.originalFile)).arrayBuffer()),original);
  },original);
 });
+
+test('a slow video scan does not hold up exact comment conversion',async()=>{
+ let release;
+ const gate=new Promise(resolve=>{release=resolve;});
+ await withApi(async(_url,{scope})=>{
+  if(scope==='video'){await gate;return {...discovery,scope:'video',commentId:null,exactCommentMatched:false};}
+  return discovery;
+ },async({post,poll})=>{
+  const slow=await post({url,scope:'video'});
+  try{
+   const fast=await post({url});
+   assert.equal(fast.status,'running');
+   assert.equal((await poll(fast.id)).status,'succeeded');
+  }finally{release();await poll(slow.id);}
+ });
+});
+
+test('concurrent requests for the same link share work and every caller gets a result',async()=>{
+ let scans=0;
+ await withApi(async()=>{scans++;return discovery;},async({post,poll})=>{
+  const responses=await Promise.all(Array.from({length:25},()=>post({url})));
+  assert.ok(responses.every(response=>response.httpStatus===202));
+  assert.equal(new Set(responses.map(response=>response.id)).size,1);
+  assert.equal((await poll(responses[0].id)).status,'succeeded');
+  assert.equal(scans,1);
+ });
+});

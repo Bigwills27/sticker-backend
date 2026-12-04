@@ -24,6 +24,6 @@ export async function createServices({env=process.env,origins,runtimeFactory=cre
   const batches=batchFactory({store,batchStore:createBatchStore(pool,vault),runtime,diagnostics:message=>console.warn('[whatsapp-queue]',message)});
   const handle=createWhatsAppApi({store,auth,runtime,origins,batches});
   const cleanup=setInterval(()=>store.cleanup().catch(()=>console.error('[database] Scheduled cleanup could not complete.')),5*60*1000);cleanup.unref();
-  return {store,runtime,handle,batches,async start(){await store.cleanup();await runtime.startSaved();batches.start();},async close(){clearInterval(cleanup);try{await batches.close();await runtime.close()}finally{await pool.end()}}};
+  return {store,runtime,handle,batches,async start(){batches.start();await Promise.all([store.cleanup(),runtime.startSaved()]);},async close(){clearInterval(cleanup);try{await batches.close();await runtime.close()}finally{await pool.end()}}};
  }catch(error){await pool.end();throw error;}
 }

@@ -12,7 +12,7 @@ import {createWhatsAppRuntime} from '../src/whatsapp.js';
 import {createWhatsAppBatches} from '../src/whatsapp-batches.js';
 import {systemBrowser} from '../src/browser.js';
 
-const root=fileURLToPath(new URL('../../',import.meta.url)),origin='http://127.0.0.1:5198';
+const root=fileURLToPath(new URL('../../',import.meta.url)),origin='http://127.0.0.1:5198',qa=process.env.STICKER_QA_DIR||root+'qa';
 const video='https://www.tiktok.com/@example/video/7704392415708187935',sample=await readFile(new URL('../samples/animated.webp',import.meta.url));
 const candidates=Array.from({length:12},(_,index)=>({id:index.toString(16).padStart(24,'0'),videoId:'7704392415708187935',commentId:String(770000+index),author:`example${index}`,text:`Fixture sticker ${index+1}`,type:'sticker',available:true,mediaUrl:`https://p16.tiktokcdn.com/fixture-${index}.webp`}));
 candidates.push({...candidates[0],id:'f'.repeat(24),type:'photo',mediaUrl:'https://p16.tiktokcdn.com/photo.webp'});
@@ -44,10 +44,11 @@ try{
  async function until(predicate){const end=Date.now()+30000;while(Date.now()<end){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,50));}throw new Error('Fixture state did not arrive.');}
  await until(()=>sent.length===1);const batchId=await page.evaluate(()=>localStorage.getItem('sticker-studio.whatsapp-queue'));
  await page.reload();await page.getByRole('region',{name:'WhatsApp sticker queue'}).waitFor();assert.equal(await page.evaluate(()=>localStorage.getItem('sticker-studio.whatsapp-queue')),batchId);
- await page.screenshot({path:root+'qa/bulk-whatsapp-active-desktop.png',fullPage:true});await page.setViewportSize({width:390,height:844});await page.screenshot({path:root+'qa/bulk-whatsapp-active-mobile.png',fullPage:true});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await page.setViewportSize({width:1440,height:1100});
+ await page.screenshot({path:qa+'/bulk-whatsapp-active-desktop.png',fullPage:true});await page.setViewportSize({width:390,height:844});await page.screenshot({path:qa+'/bulk-whatsapp-active-mobile.png',fullPage:true});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await page.setViewportSize({width:1440,height:1100});
  assert.ok(!JSON.stringify(await page.evaluate(()=>({...localStorage}))).includes('2025550123'));
- release();gate=null;await page.getByRole('heading',{name:'Your stickers are on WhatsApp',exact:true}).waitFor({timeout:45000});assert.equal(sent.length,2);assert.ok(sent[1].startedAt-sent[0].startedAt>=1500);assert.ok(sent.every(item=>item.payload.isAnimated===true));
- checks.push('Browser → HTTP → Postgres → Baileys fixture sent animated stickers sequentially with 1.5-second pacing; refresh restored progress; phone absent from browser persistence.');
+ const galleryUrl=page.url();await page.goto('about:blank');release();gate=null;await until(()=>sent.length===2);await page.goto(galleryUrl);
+ await page.getByRole('heading',{name:'Your stickers are on WhatsApp',exact:true}).waitFor({timeout:45000});assert.equal(sent.length,2);assert.ok(sent[1].startedAt-sent[0].startedAt>=1500);assert.ok(sent.every(item=>item.payload.isAnimated===true));
+ checks.push('Browser → HTTP → Postgres → Baileys fixture sent animated stickers sequentially with 1.5-second pacing; delivery continued after leaving the page; refresh restored progress; phone absent from browser persistence.');
  await page.getByRole('button',{name:'Dismiss queue',exact:true}).click();await page.getByRole('button',{name:'Open sticker 1 by @example0',exact:true}).click();
  await page.getByRole('button',{name:'Download sticker',exact:true}).waitFor();assert.ok(decodeURIComponent(new URL(page.url()).hash).includes('share_comment_id=770000'));
  await page.reload();await page.getByRole('button',{name:'Download sticker',exact:true}).waitFor();
@@ -61,9 +62,9 @@ try{
  await until(()=>sent.length===3);await page.getByRole('button',{name:'Stop queue',exact:true}).click();release();gate=null;
  await page.getByRole('heading',{name:'Queue stopped',exact:true}).waitFor();assert.equal(sent.length,3);assert.equal(await page.getByRole('region',{name:'WhatsApp sticker queue'}).getByText('Stopped',{exact:true}).count(),2);
  checks.push('Stopping an in-progress batch allowed its active sticker to finish and stopped both remaining stickers.');
- await page.screenshot({path:root+'qa/bulk-whatsapp-desktop.png',fullPage:true});
- await page.setViewportSize({width:390,height:844});await page.screenshot({path:root+'qa/bulk-whatsapp-mobile.png',fullPage:true});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+ await page.screenshot({path:qa+'/bulk-whatsapp-desktop.png',fullPage:true});
+ await page.setViewportSize({width:390,height:844});await page.screenshot({path:qa+'/bulk-whatsapp-mobile.png',fullPage:true});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
  await page.setViewportSize({width:320,height:740});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
  await page.getByRole('button',{name:'Dismiss queue',exact:true}).click();await page.getByRole('button',{name:'Convert another',exact:true}).click();assert.equal(new URL(page.url()).hash,'');
- assert.deepEqual(errors,[]);checks.push('390px and 320px layouts fit; Convert another cleared the hash; no browser JavaScript errors.');await writeFile(root+'qa/bulk-links-browser.txt',checks.join('\n')+'\n');console.log(checks.join('\n'));
+ assert.deepEqual(errors,[]);checks.push('390px and 320px layouts fit; Convert another cleared the hash; no browser JavaScript errors.');await writeFile(qa+'/bulk-links-browser.txt',checks.join('\n')+'\n');console.log(checks.join('\n'));
 }finally{release?.();await browser?.close();await vite?.close();if(server)await new Promise(resolve=>server.close(resolve));await services?.close();}

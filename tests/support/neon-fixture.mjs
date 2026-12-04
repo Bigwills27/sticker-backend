@@ -16,14 +16,15 @@ export async function neonFixture({origin='http://127.0.0.1:5197',embedded=false
  const pool=embedded?(await import('./pglite-pool.mjs')).createTestPool():undefined;
  const sockets=[],sent=[];
  const services=await createServices({pool,env:{...process.env,DATABASE_URL:testUrl,ADMIN_JWT_SECRET:process.env.ADMIN_JWT_SECRET||randomBytes(48).toString('base64url'),WHATSAPP_ENCRYPTION_KEY:process.env.WHATSAPP_ENCRYPTION_KEY||randomBytes(32).toString('base64')},origins:new Set([origin]),runtimeFactory:options=>createWhatsAppRuntime({...options,socketFactory:config=>{
-  const socket={ev:new EventEmitter(),user:{id:'2348000000000:1@s.whatsapp.net',name:'Integration fixture'},end(){},async logout(){},async requestPairingCode(){return '12345678'},async onWhatsApp(phone){return [{jid:phone+'@s.whatsapp.net',exists:true}]},async sendMessage(jid,payload){sent.push({jid,payload});return {key:{id:`fixture-${sent.length}`}}}};
+  const socket={authState:config.auth,ev:new EventEmitter(),user:{id:'2348000000000:1@s.whatsapp.net',name:'Integration fixture'},end(){},async logout(){},async requestPairingCode(){return '12345678'},async onWhatsApp(phone){return [{jid:phone+'@s.whatsapp.net',exists:true}]},async sendMessage(jid,payload){sent.push({jid,payload});return {key:{id:`fixture-${sent.length}`}}}};
   sockets.push(socket);
-  setTimeout(()=>socket.ev.emit('connection.update',{connection:'connecting',qr:'integration-fixture-only-not-a-real-whatsapp-login'}),20).unref();
+  if(!config.auth.creds.registered)setTimeout(()=>socket.ev.emit('connection.update',{connection:'connecting',qr:'integration-fixture-only-not-a-real-whatsapp-login'}),20).unref();
   return socket;
  }})});
  // The URL guard above makes these resets exclusive to a user-provisioned test branch.
  for(const table of ['ss_admin_sessions','ss_sticker_requests','ss_admin_events','ss_whatsapp_auth','ss_whatsapp_leases','ss_rate_limits','ss_admins'])await services.store.pool.query(`DELETE FROM ${table}`);
  await services.store.seedAdmin(testEmail,await hashPassword(testPassword));
+ await services.start();
  const server=createStickerServer({services,frontendOrigins:origin});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const base=`http://127.0.0.1:${server.address().port}`;

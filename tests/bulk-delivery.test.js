@@ -50,13 +50,14 @@ test('persistent batch queue delivers in order, deduplicates submission and stor
  }finally{release?.();await queue.close();await pool.end();}
 });
 
-test('cancelled items do not send and resuming after restart requires the original number',async()=>{
+test('legacy batches can verify the original number and cancelled items do not send',async()=>{
  const pool=createTestPool(),vault=createVault(randomBytes(32).toString('base64')),store=createStore(pool,vault),batchStore=createBatchStore(pool,vault);
  const runtime={status:()=>({status:'connected'}),sendToNumber:async()=>assert.fail('cancelled queue must never send')};
  const queue=createWhatsAppBatches({store,batchStore,runtime}),input={...selection,discoveryJobId:'a'.repeat(32),requestId:'c'.repeat(32),phoneNumber:'+12025550123',country:'US'};
  let restarted;
  try{
   await migrate(pool);const batch=await queue.create(input,'fixture-ip',async()=>selectBatchCandidates(input,discovery));await queue.close();
+  await pool.query('UPDATE ss_whatsapp_batches SET recipient_ciphertext=NULL WHERE id=$1',[batch.id]);
   restarted=createWhatsAppBatches({store,batchStore,runtime});assert.equal((await restarted.status(batch.id)).needsNumber,true);
   await assert.rejects(()=>restarted.resume(batch.id,{phoneNumber:'+442079460018',country:'GB'}),{code:'RECIPIENT_MISMATCH'});
   await restarted.resume(batch.id,{phoneNumber:'+12025550123',country:'US'});assert.equal((await restarted.status(batch.id)).needsNumber,false);
@@ -75,7 +76,7 @@ test('restart cleanup reconciles a confirmed delivery before failing stale batch
  try{
   await migrate(pool);const input={...selection,discoveryJobId:'a'.repeat(32),requestId:'d'.repeat(32),phoneNumber:'+12025550123',country:'US'};
   const batch=await queue.create(input,'fixture-ip',async()=>selectBatchCandidates(input,discovery));
-  await batchStore.acquire('crashed-worker');const item=await batchStore.next('crashed-worker',[batch.id]),recipientHash=store.hashRecipient('12025550123@s.whatsapp.net');
+  await batchStore.acquire('crashed-worker');const item=await batchStore.next('crashed-worker'),recipientHash=store.hashRecipient('12025550123@s.whatsapp.net');
   const delivery=await store.prepareDirectRequest(item.delivery_token_hash,recipientHash,Buffer.from('sticker'));
   await store.claimRequest(item.delivery_token_hash,recipientHash);await store.finishRequest(delivery.id,'delivered','confirmed-before-crash');
   await batchStore.setState(item.id,'sending');await pool.query("UPDATE ss_whatsapp_batch_items SET updated_at=now()-interval '6 minutes' WHERE id=$1",[item.id]);
@@ -92,4 +93,31 @@ test('batch admission reserves per-sticker quotas atomically and retries do not 
   assert.equal((await pool.query('SELECT count(*)::int AS count FROM ss_whatsapp_batches')).rows[0].count,1);
   assert.equal((await pool.query("SELECT count FROM ss_rate_limits WHERE key='whatsapp-global'")).rows[0].count,10);
  }finally{await queue.close();await pool.end();}
+});
+
+test('a prepared single sticker queues while offline and delivers after a worker restart',async()=>{
+ const pool=createTestPool(),vault=createVault(randomBytes(32).toString('base64')),store=createStore(pool,vault),batchStore=createBatchStore(pool,vault);
+ let connected=false,received;
+ const runtime={status:()=>({status:connected?'connected':'reconnecting'}),async sendToNumber({tokenHash,phoneNumber}){
+  const request=await store.claimRequest(tokenHash,store.hashRecipient(phoneNumber.slice(1)+'@s.whatsapp.net'));
+  received={phoneNumber,sticker:request.sticker.toString()};
+  await store.finishRequest(request.id,'delivered','fixture');
+ }};
+ const options={store,batchStore,runtime,download:async()=>assert.fail('prepared stickers need no download')};
+ const queue=createWhatsAppBatches(options);
+ const input={jobId:'a'.repeat(32),requestId:'b'.repeat(32),phoneNumber:'+12025550123',country:'US'};
+ let restarted;
+ try{
+  await migrate(pool);
+  const batch=await queue.createSingle(input,'fixture-ip',async()=>Buffer.from('prepared sticker'));
+  assert.equal(batch.status,'queued');assert.equal(batch.waitingForConnection,true);
+  await queue.close();
+  restarted=createWhatsAppBatches(options);
+  assert.equal((await restarted.status(batch.id)).needsNumber,false);
+  assert.equal((await restarted.createSingle(input,'fixture-ip',async()=>assert.fail('retry must not read expired files'))).id,batch.id);
+  connected=true;await restarted.tick();
+  assert.deepEqual(received,{phoneNumber:input.phoneNumber,sticker:'prepared sticker'});
+  assert.equal((await restarted.status(batch.id)).status,'completed');
+  assert.equal((await pool.query('SELECT recipient_ciphertext FROM ss_whatsapp_batches')).rows[0].recipient_ciphertext,null);
+ }finally{await queue.close();await restarted?.close();await pool.end();}
 });

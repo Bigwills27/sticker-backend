@@ -39,7 +39,7 @@ Stop a locally connected bot backend when moving the same session to Render. The
 
 The encryption key must stay the same across deploys. Changing or losing it makes existing encrypted WhatsApp credentials unreadable. Keep a secure backup of the Render settings. Keep the signing secret stable too; changing it invalidates existing admin logins.
 
-Reconnect preserves the account's credentials and Signal keys. The runtime saves current credentials before sealing the old auth adapter, drains pending writes, closes the socket and reloads the saved session for the replacement. WhatsApp's post-pairing restart (515) uses this same path. A silent connection with registered credentials retries with exponential backoff, up to six retries; it does not delete the account. A new runtime automatically loads saved authentication on startup. Storage or ownership failures stop safely and expose recovery controls.
+Reconnect preserves the account's credentials and Signal keys. The runtime saves current credentials before sealing the old auth adapter, drains pending writes, closes the socket and reloads the saved session for the replacement. WhatsApp's post-pairing restart (515) uses this same path. A silent connection with registered credentials keeps retrying with exponential backoff capped at 30 seconds. A new runtime automatically loads saved authentication on startup. Storage or ownership failures stop safely and expose recovery controls.
 
 Signal reads use a fresh per-socket Baileys cache. Writes still await encrypted database persistence; queued updates share batches and repeated updates retain the latest snapshot. A failed key write stops the socket, so unsaved cached keys cannot silently keep the account running. The cache is discarded on replacement/reset.
 
@@ -51,7 +51,7 @@ The connection lifecycle was compared with `/Users/Wills/Desktop/projects/whatsa
 
 ## Recover a failed or stuck WhatsApp connection
 
-Open `/admin` and choose **Reset session → Reset and get new QR**. This stops the old socket, deletes the WhatsApp credentials and Signal keys stored in Neon, and starts a fresh QR connection. There are no session files to remove on Render. Your admin account and login remain available. No shell or new environment variable is required.
+Open `/admin` and choose **Reconnect WhatsApp** to reopen the socket with its saved credentials. If WhatsApp requires a fresh link, choose **Reset session → Reset and get new QR**. This stops the old socket, deletes the WhatsApp credentials and Signal keys stored in Neon, and starts a fresh QR connection. There are no session files to remove on Render. Your admin account and login remain available. No shell or new environment variable is required.
 
 Reset changes the connection owner in the same database transaction as deletion, so delayed writes from the old connection cannot recreate its keys. If another backend actively owns the session, stop that backend or wait for its lease to expire before resetting. Reset does not erase a different active owner's session.
 
@@ -63,19 +63,20 @@ If a fresh QR still fails, check the displayed reason and last WhatsApp disconne
 
 ## Visitor delivery
 
-After conversion, **Send to WhatsApp** opens a country/phone modal. Nigeria is the default; countries can be searched by name or calling code, with flags and automatic international-prefix detection. A preview shows the international number understood from local, international, spaced or pasted input. **Send sticker** validates the number again on the backend, checks registration with Baileys `onWhatsApp`, and sends the converted WebP directly from the connected account. Animated WebP keeps its animation metadata. The page shows success or an actionable error without opening WhatsApp Web. Phone metadata loads with the send component.
+After conversion, **Send to WhatsApp** opens a country and phone-number form. **Queue sticker** submits one sticker to the backend. Once the queue is confirmed, the visitor can close the tab. The worker checks registration with WhatsApp and sends the sticker when the connection is ready. The page shows progress and any delivery error when the visitor returns.
 
-Each attempt has a random request identifier bound to its sticker and normalized recipient. A repeated request checks the existing delivery status rather than sending twice. The validated sticker is encrypted while pending and removed after delivery/failure. Recipient numbers are stored as keyed hashes, not plaintext. Requests are limited by IP, globally and per recipient. Registration checks happen on submission; typing only parses/formats locally. The visitor should enter their own WhatsApp number. Existing chat-command links issued by older frontend versions remain supported.
-
-The button remains visible for converted stickers while the service is checking or offline, with a disabled state and explanation. Availability refreshes every 15 seconds while visible and when the visitor returns to the tab or regains connectivity. A sticker already open on screen becomes sendable without reloading once the admin connection is ready. Download and Share remain available.
+Each attempt has a random request identifier bound to its sticker and normalized recipient. Repeating it returns the same queue. The visitor should enter their own WhatsApp number. Existing chat-command links remain supported.
 
 ### Bulk delivery and shareable links
 
 The gallery offers **Send all to WhatsApp** or **Send selected to WhatsApp**, with a maximum of 10 available stickers per batch. Bulk download/share buttons are hidden. Photos and unavailable stickers cannot be selected for WhatsApp. A result with more than 10 stickers requires a selection; **Select first 10** is explicit and does not silently trim a send request.
 
-Migration `002_whatsapp_batches.sql` adds batch progress, encrypted source references and a worker lease. Startup applies numbered migrations automatically; no new environment values or paid Render shell are required. Deploy both backend and frontend. Global admission is capped at 100 pending items; batches reserve the existing 10-sticker/IP/10-minute and 200-sticker/global/hour allowances, plus a 10-sticker/recipient/10-minute allowance. All outgoing sticker transport calls, including single sends, run serially with at least 1.5 seconds between messages.
+Migration `003_whatsapp_queue_recipients.sql` lets the existing delivery worker resume single and bulk jobs after a backend restart. Startup applies numbered migrations automatically; no new environment values or paid Render shell are required. Deploy both backend and frontend. Global admission is capped at 100 pending items; batches reserve the existing 10-sticker/IP/10-minute and 200-sticker/global/hour allowances, plus a 10-sticker/recipient/10-minute allowance. All outgoing sticker transport calls, including single sends, run serially with at least 1.5 seconds between messages.
 
-The queue displays per-item progress and supports stopping items that have not started. Its opaque ID is the only queue data saved in browser storage. Form destination numbers remain in server memory and are never written to delivery records or browser storage; those records use keyed recipient hashes. Baileys separately persists encryption-session identifiers and sealed protocol data, which can include recipient identifiers. The UI therefore promises no phone numbers in delivery history and re-entry for future sends, rather than absolute non-storage across the WhatsApp protocol. Refreshing the page restores progress; after a backend restart, visitors re-enter the same number to continue pending items. A delivery with uncertain outcome is not automatically resent. Pending batches expire after 30 minutes and batch records are removed after another day.
+The queue displays per-item progress and supports stopping items that have yet to start. The browser saves only the queue ID. The backend encrypts the destination number with the existing vault key and clears it when the queue completes, stops, or expires. Pending queues expire after 30 minutes. A queue created before migration 003 can require the visitor to enter the original number to continue. Delivery with an uncertain outcome requires checking WhatsApp before attempting another send.
+
+An active backend can keep processing after the visitor closes the tab. A sleeping backend resumes work when it wakes if the queue is still within its delivery window. For continuously available delivery and a live linked-device connection, run the backend on always-on compute.
+
 
 The address bar holds a fragment such as `/#tiktok=<encoded TikTok URL>&scope=video`. Opening it fetches fresh results automatically. Opening one gallery item writes its canonical comment link; **Browse this video** stores video mode. Browser Back/Forward restores those views. Reset clears the fragment. Links contain no phone numbers, converted files, queue IDs or temporary backend job IDs.
 
@@ -88,6 +89,7 @@ The backend ignores group messages, history messages, old commands and unrelated
 - `ss_whatsapp_auth`: separately encrypted credentials and Signal keys; BufferJSON preserves binary values.
 - `ss_whatsapp_leases`: one expiring connection-owner lease, avoiding two bot connections during deploys.
 - `ss_sticker_requests`: hashed request code, encrypted WebP, expiry and delivery status. Recipient identifiers use a keyed hash. Encrypted media is removed after delivery, failure or expiry.
+- `ss_whatsapp_batches` and `ss_whatsapp_batch_items`: delivery progress and temporarily encrypted recipient and sticker data.
 - `ss_admin_events`: generic operational events and timestamps, retained for seven days.
 - `ss_rate_limits` and `ss_migrations`: persistent rate counters and migration history.
 

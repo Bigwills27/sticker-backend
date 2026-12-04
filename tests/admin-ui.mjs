@@ -7,7 +7,7 @@ import path from 'node:path';
 import {systemBrowser} from '../src/browser.js';
 import {neonFixture,testEmail,testPassword,until} from './support/neon-fixture.mjs';
 
-const root=fileURLToPath(new URL('../../',import.meta.url)),qa=path.join(root,'qa');
+const root=fileURLToPath(new URL('../../',import.meta.url)),qa=process.env.STICKER_QA_DIR||path.join(root,'qa');
 await mkdir(qa,{recursive:true});
 let fixture,vite,browser;const errors=[],checks=[];
 try{
@@ -36,7 +36,16 @@ try{
  await page.getByAltText('Scan this QR code with WhatsApp to link your account').waitFor({timeout:20000});
  assert.deepEqual(await fixture.services.store.readAuth('session',['before-reset']),{});
  checks.push('Confirmed admin reset deletes saved keys through HTTP/Postgres and generates a fresh QR without signing out');
- fixture.sockets.at(-1).ev.emit('connection.update',{connection:'open'});await until(()=>fixture.services.runtime.status().status==='connected');
+ const paired=fixture.sockets.at(-1);
+ paired.authState.creds.registered=true;
+ paired.ev.emit('connection.update',{connection:'open'});
+ await until(()=>fixture.services.runtime.status().status==='connected');
+ await page.getByRole('button',{name:'Reconnect WhatsApp',exact:true}).click();
+ await until(()=>fixture.sockets.length===3);
+ assert.equal(fixture.sockets.at(-1).authState.creds.registered,true);
+ fixture.sockets.at(-1).ev.emit('connection.update',{connection:'open'});
+ await until(()=>fixture.services.runtime.status().status==='connected');
+ checks.push('Admin reconnect opens a new socket and retains saved credentials');
  await page.getByRole('button',{name:'Send test to myself',exact:true}).waitFor({timeout:20000});
  await page.getByRole('button',{name:'Send test to myself',exact:true}).click();await page.getByRole('status').filter({hasText:'Test sticker sent'}).waitFor({timeout:30000});assert.equal(fixture.sent[0].jid,'2348000000000@s.whatsapp.net');
  await page.screenshot({path:path.join(qa,'admin-dashboard-desktop.png'),fullPage:true});
@@ -52,18 +61,36 @@ try{
  publicAvailable=true;await page.evaluate(()=>window.dispatchEvent(new Event('online')));await until(()=>sendButton.isEnabled());
  checks.push('WhatsApp send button stays visible offline and becomes usable after connection without reloading the sticker');
  const pagesBefore=context.pages().length;await sendButton.click();
- await page.getByLabel('Country',{exact:true}).selectOption('GB');await page.getByLabel('Your WhatsApp number',{exact:true}).fill('020 7946 0018');await page.getByText('We’ll send to +44 20 7946 0018',{exact:true}).waitFor();
+ async function chooseCountry(name){
+  await page.getByRole('button',{name:/Choose country/}).click();
+  await page.getByRole('option',{name:new RegExp(name)}).click();
+ }
+ await chooseCountry('United Kingdom');await page.getByLabel('Your WhatsApp number',{exact:true}).fill('020 7946 0018');await page.getByText('We’ll send to +44 20 7946 0018',{exact:true}).waitFor();
  const liveSocket=fixture.sockets.at(-1),originalLookup=liveSocket.onWhatsApp;liveSocket.onWhatsApp=async()=>[];
- await page.getByRole('button',{name:'Send sticker',exact:true}).click();await page.getByRole('alert').filter({hasText:'not registered on WhatsApp'}).waitFor();assert.equal(fixture.sent.length,1);liveSocket.onWhatsApp=originalLookup;
- await page.getByLabel('Country',{exact:true}).selectOption('NG');await page.getByLabel('Your WhatsApp number',{exact:true}).fill('0915 973 9013');await page.getByText('We’ll send to +234 915 973 9013',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'Queue sticker',exact:true}).click();
+ await page.getByText(/not registered on WhatsApp/).waitFor();
+ assert.equal(fixture.sent.length,1);liveSocket.onWhatsApp=originalLookup;
+ await page.getByRole('button',{name:'Dismiss queue'}).click();await sendButton.click();
+ await chooseCountry('Nigeria');await page.getByLabel('Your WhatsApp number',{exact:true}).fill('0915 973 9013');await page.getByText('We’ll send to +234 915 973 9013',{exact:true}).waitFor();
  await page.screenshot({path:path.join(qa,'whatsapp-phone-form-desktop.png'),fullPage:true});await page.setViewportSize({width:390,height:844});await page.screenshot({path:path.join(qa,'whatsapp-phone-form-mobile.png'),fullPage:true});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.setViewportSize({width:320,height:780});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.evaluate(()=>{const original=window.fetch;window.deliveryAttemptIds=[];window.fetch=async(url,options)=>{if(String(url).endsWith('/api/whatsapp/send')){window.deliveryAttemptIds.push(JSON.parse(options.body).requestId);if(window.deliveryAttemptIds.length===1)throw new DOMException('Interrupted connection fixture','AbortError');}return original(url,options)}});
- await page.getByRole('button',{name:'Send sticker',exact:true}).click();await page.getByRole('alert').filter({hasText:'Interrupted connection fixture'}).waitFor();
- await page.getByRole('button',{name:'Send sticker',exact:true}).click();await page.getByRole('status').filter({hasText:'Sticker sent to +234 915 973 9013'}).waitFor({timeout:30000});
- const attemptIds=await page.evaluate(()=>window.deliveryAttemptIds);assert.equal(attemptIds.length,2);assert.equal(attemptIds[0],attemptIds[1]);
- assert.equal(fixture.sent.length,2);assert.equal(fixture.sent.at(-1).jid,'2349159739013@s.whatsapp.net');assert.equal(fixture.sent.at(-1).payload.isAnimated,true);assert.equal(context.pages().length,pagesBefore);
+ await page.getByRole('button',{name:'Queue sticker',exact:true}).click();await page.getByRole('alert').filter({hasText:'Interrupted connection fixture'}).waitFor();
+ let release;
+ const transportGate=new Promise(resolve=>{release=resolve;});
+ liveSocket.onWhatsApp=async phone=>{await transportGate;return originalLookup(phone);};
+ try{
+  await page.getByRole('button',{name:'Queue sticker',exact:true}).click();
+  await page.getByRole('region',{name:'WhatsApp sticker queue'}).waitFor();
+  const attemptIds=await page.evaluate(()=>window.deliveryAttemptIds);assert.equal(attemptIds.length,2);assert.equal(attemptIds[0],attemptIds[1]);
+  assert.equal(context.pages().length,pagesBefore);
+  await page.goto('about:blank');
+ }finally{release();}
+ await until(()=>fixture.sent.length===2,30000);
+ assert.equal(fixture.sent.at(-1).jid,'2349159739013@s.whatsapp.net');assert.equal(fixture.sent.at(-1).payload.isAnimated,true);
+ await page.goto(origin);
+ await page.getByText('1 of 1 sticker sent',{exact:true}).waitFor({timeout:30000});
  await page.setViewportSize({width:1440,height:1000});await page.screenshot({path:path.join(qa,'whatsapp-result-desktop.png'),fullPage:true});
- checks.push('Visitor phone form formats UK/Nigerian numbers, rejects a non-WhatsApp fixture, sends animated sticker directly, shows success, retains its request ID after an aborted fetch, and never opens a new tab; 390px/320px layouts fit');
+ checks.push('Single delivery continues after leaving the page, restores queue progress, and deduplicates a retried submission');
  await page.goto(origin+'/admin');await page.getByRole('heading',{name:'WhatsApp desk.'}).waitFor();
  await page.getByRole('button',{name:'Disconnect',exact:true}).click();await page.getByRole('button',{name:'Keep connected',exact:true}).waitFor();await page.getByRole('button',{name:'Yes, disconnect',exact:true}).click();await until(()=>fixture.services.runtime.status().status==='disconnected',30000).catch(async error=>{await page.screenshot({path:path.join(qa,'admin-ui-failure.png'),fullPage:true});console.log('Runtime status on disconnect timeout:',fixture.services.runtime.status().status);throw error;});
  await page.getByRole('button',{name:'Sign out',exact:true}).click();await page.getByRole('heading',{name:'Welcome back.'}).waitFor();await page.reload();await page.getByRole('heading',{name:'Welcome back.'}).waitFor();

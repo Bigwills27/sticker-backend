@@ -34,7 +34,7 @@ test('a timed-out send retires its socket before another sticker can start',asyn
 });
 test('a stalled heartbeat cannot keep a socket alive beyond its lease safety deadline',async context=>{
  context.mock.timers.enable({apis:['setTimeout']});const t=setup({timeouts:{leaseSafety:40}});await t.runtime.startSaved();t.sockets[0].ev.emit('connection.update',{connection:'open'});await tick();
- context.mock.timers.tick(40);await tick();assert.equal(t.runtime.status().status,'error');assert.equal(t.runtime.status().errorCode,'LEASE_RENEWAL_TIMEOUT');await t.runtime.close();
+ context.mock.timers.tick(40);await tick();assert.equal(t.runtime.status().status,'reconnecting');assert.equal(t.runtime.status().errorCode,'LEASE_RENEWAL_TIMEOUT');await t.runtime.close();
 });
 test('a test send survives a transient heartbeat error while ownership is still valid',async context=>{
  context.mock.timers.enable({apis:['setInterval']});const t=setup();await t.runtime.startSaved();const socket=t.sockets[0];socket.ev.emit('connection.update',{connection:'open'});await tick();
@@ -72,7 +72,7 @@ test('lease contention prevents pairing and connected test sends to normalized o
 test('logged out connection clears auth and requires manual pairing',async()=>{const t=setup();await t.runtime.startSaved();t.sockets[0].ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:401}}}});await tick();assert.equal(t.runtime.status().status,'disconnected');assert.equal(await t.store.hasAuth(),false);await t.runtime.close()});
 test('QR material is cleared when connection opens and phone pairing validates input',async()=>{const t=setup();await assert.rejects(t.runtime.connect({method:'code',phoneNumber:'bad'}),/international/);await t.runtime.connect({method:'qr'});t.sockets[0].ev.emit('connection.update',{qr:'private-qr'});await waitFor(()=>t.runtime.status().qr);assert.match(t.runtime.status().qr,/^data:image\/png/);assert.ok(t.runtime.status().pairingExpiresAt);t.sockets[0].ev.emit('connection.update',{connection:'open'});await tick();assert.equal(t.runtime.status().qr,null);await t.runtime.close()});
 test('send failure consumes the request and records failure without retrying the sticker',async()=>{const t=setup();await t.runtime.startSaved();const s=t.sockets[0];s.sendMessage=async()=>{throw new Error('private transport detail')};s.ev.emit('connection.update',{connection:'open'});await tick();s.ev.emit('messages.upsert',{type:'notify',messages:[message()]});await tick();assert.deepEqual(t.finished,[['r1','failed']]);assert.equal(t.runtime.status().error,null);await t.runtime.close()});
-test('credential persistence failures stop the connection with a generic error',async()=>{const t=setup({authFactory:async()=>({state:{creds:{},keys:{}},saveCreds:async()=>{throw new Error('secret')},flush:async()=>{}})});await t.runtime.startSaved();t.sockets[0].ev.emit('creds.update',{});await tick();assert.equal(t.runtime.status().status,'error');assert.doesNotMatch(t.runtime.status().error,/secret/);await t.runtime.close()});
+test('credential persistence failures stop the connection with a generic error',async()=>{const t=setup({authFactory:async()=>({state:{creds:{},keys:{}},saveCreds:async()=>{throw new Error('secret')},flush:async()=>{}})});await t.runtime.connect();t.sockets[0].ev.emit('creds.update',{});await tick();assert.equal(t.runtime.status().status,'error');assert.doesNotMatch(t.runtime.status().error,/secret/);await t.runtime.close()});
 test('animated WebP is sent with animation metadata intact',async()=>{const t=setup();const bytes=Buffer.concat([Buffer.from('RIFF'),Buffer.from([12,0,0,0]),Buffer.from('WEBPANIM'),Buffer.from([0,0,0,0])]);t.store.claimRequest=async()=>({id:'animated',sticker:bytes});await t.runtime.startSaved();const s=t.sockets[0];s.ev.emit('connection.update',{connection:'open'});await tick();s.ev.emit('messages.upsert',{type:'notify',messages:[message()]});await tick();assert.equal(t.sent[0][1].isAnimated,true);assert.equal(t.sent[0][1].sticker,bytes);await t.runtime.close()});
 test('admin restart replaces an unregistered pairing socket but keeps connected socket',async()=>{const t=setup({authFactory:async()=>({state:{creds:{registered:false},keys:{}},saveCreds:async()=>{},flush:async()=>{}})});await t.runtime.connect({method:'qr'});const old=t.sockets[0];await t.runtime.connect({method:'code',phoneNumber:'2348123456789'});assert.equal(t.sockets.length,2);old.ev.emit('connection.update',{connection:'open'});await tick();assert.notEqual(t.runtime.status().status,'connected');t.sockets[1].ev.emit('connection.update',{connection:'open'});await tick();await t.runtime.connect({method:'qr'});assert.equal(t.sockets.length,2);await t.runtime.close()});
 test('disconnect cannot erase credentials owned by another runtime',async()=>{const t=setup();t.store.acquireLease=async()=>false;await t.runtime.connect({method:'qr'});await assert.rejects(t.runtime.disconnect(),{code:'SESSION_BUSY'});assert.equal(await t.store.hasAuth(),true);await t.runtime.close()});
@@ -111,14 +111,16 @@ test('a silent saved-session connection retries without deleting credentials and
  await t.runtime.reset();assert.equal(t.sockets.length,2);context.mock.timers.tick(1000);await tick();assert.equal(t.sockets.length,2);await t.runtime.close();
 });
 
-test('saved-session timeout retries are bounded and never erase the paired account',async context=>{
+test('saved-session timeout retries continue with capped backoff and retain the paired account',async context=>{
  context.mock.timers.enable({apis:['setTimeout']});
  const t=setup();await t.runtime.startSaved();
  for(let attempt=1;attempt<=7;attempt++){
   context.mock.timers.tick(45000);await tick();
   if(attempt<=6){assert.equal(t.runtime.status().retryAttempt,attempt);context.mock.timers.tick(Math.min(30000,1000*2**(attempt-1)));await tick();}
  }
- assert.equal(t.sockets.length,7);assert.equal(t.runtime.status().status,'error');assert.equal(t.runtime.status().errorCode,'RECONNECT_LIMIT');assert.equal(await t.store.hasAuth(),true);await t.runtime.close();
+ assert.equal(t.sockets.length,7);assert.equal(t.runtime.status().status,'reconnecting');assert.equal(t.runtime.status().retryAttempt,7);assert.equal(await t.store.hasAuth(),true);
+ context.mock.timers.tick(29999);await tick();assert.equal(t.sockets.length,7);
+ context.mock.timers.tick(1);await tick();assert.equal(t.sockets.length,8);await t.runtime.close();
 });
 
 test('phone pairing waits for QR readiness and only requests one code per socket',async()=>{
@@ -177,4 +179,21 @@ test('a reset that times out acquiring its lease releases a late successful acqu
  t.store.acquireLease=()=>new Promise(resolve=>{acquire=resolve});t.store.releaseLease=async()=>{released++};
  const resetting=t.runtime.reset();const keepAlive=setTimeout(()=>{},1000);
  try{await assert.rejects(resetting,{code:'RESET_FAILED'});acquire(true);await tick();assert.equal(released,1);assert.equal(t.runtime.status().status,'error');}finally{clearTimeout(keepAlive);await t.runtime.close();}
+});
+
+test('admin reconnect replaces the socket using saved credentials without clearing auth',async()=>{
+ const t=setup();
+ try{
+  await t.runtime.startSaved();
+  const original=t.sockets[0];
+  let ended=false;original.end=()=>{ended=true;};
+  original.ev.emit('connection.update',{connection:'open'});await tick();
+  await t.runtime.reconnect();
+  assert.equal(ended,true);assert.equal(await t.store.hasAuth(),true);
+  assert.equal(t.sockets.length,2);assert.equal(t.sockets[1].authState.creds.registered,true);
+  original.ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{statusCode:401}}});await tick();
+  assert.equal(await t.store.hasAuth(),true);
+  t.sockets[1].ev.emit('connection.update',{connection:'open'});await tick();
+  assert.equal(t.runtime.status().status,'connected');
+ }finally{await t.runtime.close();}
 });
